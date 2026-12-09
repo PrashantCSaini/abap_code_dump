@@ -1,0 +1,95 @@
+"! Session-level buffer for GSAM partner checks.
+"! Avoids repeated RFC calls to ZGSAM_GARM for the same partner number.
+CLASS zcl_gsam_partner_buffer DEFINITION
+  PUBLIC
+  FINAL
+  CREATE PRIVATE.
+
+  PUBLIC SECTION.
+    "! Same type as the partner field read from CRMD_ORDER_INDEX
+    TYPES ty_partner TYPE crmd_order_index-partner_no.
+
+    "! Returns the GSAM flag for a partner.
+    "! 1. Partner already buffered -> return buffered flag (no RFC)
+    "! 2. Not buffered -> call RFC ZGSAM_GARM, buffer the result, return it
+    "! RFC failure => abap_false (fail closed); result is NOT buffered.
+    CLASS-METHODS get
+      IMPORTING
+        iv_partner        TYPE ty_partner
+        iv_destination    TYPE rfcdest
+      RETURNING
+        VALUE(rv_allowed) TYPE abap_bool.
+
+    "! Store (insert or update) a GSAM flag for a partner.
+    CLASS-METHODS set
+      IMPORTING
+        iv_partner TYPE ty_partner
+        iv_allowed TYPE abap_bool.
+
+    "! Empty the buffer (e.g. at the start of each search).
+    CLASS-METHODS clear.
+
+  PRIVATE SECTION.
+    TYPES: BEGIN OF ty_buffer,
+             partner TYPE ty_partner,
+             allowed TYPE abap_bool,
+           END OF ty_buffer,
+           tt_buffer TYPE SORTED TABLE OF ty_buffer WITH UNIQUE KEY partner.
+
+    CLASS-DATA gt_buffer TYPE tt_buffer.
+ENDCLASS.
+
+
+CLASS zcl_gsam_partner_buffer IMPLEMENTATION.
+
+  METHOD get.
+    DATA: lv_allowed TYPE abap_bool,
+          lv_msg     TYPE c LENGTH 255.
+
+    " Already buffered? -> no RFC needed
+    READ TABLE gt_buffer ASSIGNING FIELD-SYMBOL(<ls_buffer>)
+         WITH TABLE KEY partner = iv_partner.
+    IF sy-subrc = 0.
+      rv_allowed = <ls_buffer>-allowed.
+      RETURN.
+    ENDIF.
+
+    " Not buffered -> GSAM check via RFC
+    CALL FUNCTION 'ZGSAM_GARM' DESTINATION iv_destination
+      EXPORTING
+        i_customer            = iv_partner
+        i_user                = sy-uname
+      IMPORTING
+        e_allowed             = lv_allowed
+      EXCEPTIONS
+        system_failure        = 1 MESSAGE lv_msg
+        communication_failure = 2 MESSAGE lv_msg
+        OTHERS                = 3.
+    IF sy-subrc <> 0.
+      " Fail closed; do not buffer so a later call can retry
+      rv_allowed = abap_false.
+      RETURN.
+    ENDIF.
+
+    " Buffer the RFC result for the next duplicate partner
+    set( iv_partner = iv_partner
+         iv_allowed = lv_allowed ).
+    rv_allowed = lv_allowed.
+  ENDMETHOD.
+
+  METHOD set.
+    INSERT VALUE #( partner = iv_partner
+                    allowed = iv_allowed ) INTO TABLE gt_buffer.
+    IF sy-subrc <> 0.
+      " Already buffered - update the flag
+      MODIFY TABLE gt_buffer FROM VALUE #( partner = iv_partner
+                                           allowed = iv_allowed ).
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD clear.
+    CLEAR gt_buffer.
+  ENDMETHOD.
+
+ENDCLASS.
+
