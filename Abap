@@ -1,1 +1,194 @@
 
+"! <p class="shorttext synchronized">Session buffer for GSAM partner checks</p>
+"!
+"! Buffers the result of the GSAM check (RFC ZGSAM_GARM) per business partner,
+"! so the RFC is called only once per partner within a session instead of once
+"! per document row (many POs / contracts share the same partner).
+"!
+"! <p><strong>Usage</strong></p>
+"! <pre>
+"! IF zcl_gsam_partner_buffer=>get( iv_partner     = ls_partner-partner_no
+"!                                  iv_destination = ld_dest ) = abap_false.
+"!   " GSAM - user does not have access -> remove the record
+"! ENDIF.
+"! </pre>
+"!
+"! <p><strong>Design notes</strong></p>
+"! <ul>
+"! <li>Buffer lives in static memory = valid for the current internal session only.</li>
+"! <li>Key = RFC destination + user + BP number, so a result is never reused for
+"!     another system or another user.</li>
+"! <li>Entries expire after GC_TTL_SECONDS, because the CRM WebUI session can stay
+"!     alive for hours and the GSAM flag may change in the meantime.</li>
+"! <li>Fail closed: if the RFC fails, access is denied and nothing is buffered,
+"!     so a later call can retry.</li>
+"! </ul>
+CLASS zcl_gsam_partner_buffer DEFINITION
+  PUBLIC
+  FINAL
+  CREATE PRIVATE.
+
+  PUBLIC SECTION.
+    "! BP number - same type as the partner field read from CRMD_ORDER_INDEX
+    TYPES ty_partner TYPE crmd_order_index-partner_no.
+
+    "! Time (in seconds) a buffered GSAM flag stays valid before it is re-checked
+    CONSTANTS gc_ttl_seconds TYPE i VALUE 300.
+
+    "! <p class="shorttext synchronized">Get GSAM flag of a BP (buffer first, RFC if needed)</p>
+    "! 1. BP buffered and still valid -> return buffered flag (no RFC)<br/>
+    "! 2. Otherwise call RFC ZGSAM_GARM, buffer the result, return it<br/>
+    "! Returns ABAP_FALSE (access denied) if the destination is initial or the
+    "! RFC fails; such a result is not buffered.
+    "!
+    "! @parameter iv_partner     | BP number to check
+    "! @parameter iv_destination | RFC destination of the GSAM system
+    "! @parameter rv_allowed     | ABAP_TRUE = user may see the BP's records
+    CLASS-METHODS get
+      IMPORTING
+        iv_partner        TYPE ty_partner
+        iv_destination    TYPE rfcdest
+      RETURNING
+        VALUE(rv_allowed) TYPE abap_bool.
+
+    "! <p class="shorttext synchronized">Store GSAM flag of a BP in the buffer</p>
+    "! Inserts the entry, or overwrites flag and timestamp if it already exists.
+    "!
+    "! @parameter iv_partner     | BP number
+    "! @parameter iv_destination | RFC destination the flag was determined with
+    "! @parameter iv_allowed     | GSAM flag (any non-initial value = allowed)
+    CLASS-METHODS set
+      IMPORTING
+        iv_partner     TYPE ty_partner
+        iv_destination TYPE rfcdest
+        iv_allowed     TYPE abap_bool.
+
+    "! <p class="shorttext synchronized">Empty the buffer</p>
+    "! E.g. at the start of a search, or after an authorization change.
+    CLASS-METHODS clear.
+
+  PRIVATE SECTION.
+    TYPES:
+      BEGIN OF ty_bp_gsam,
+        destination TYPE rfcdest,    " RFC destination used for the check
+        uname       TYPE syuname,    " user the check was done for
+        bp_number   TYPE ty_partner, " business partner number
+        gsam_flag   TYPE abap_bool,  " GSAM result: X = allowed, space = denied
+        loaded_at   TYPE timestamp,  " when the flag was determined (UTC)
+      END OF ty_bp_gsam,
+      tt_bp_gsam TYPE SORTED TABLE OF ty_bp_gsam
+                      WITH UNIQUE KEY destination uname bp_number.
+
+    "! Buffer: destination + user + BP number -> GSAM flag
+    CLASS-DATA gt_bp_gsam TYPE tt_bp_gsam.
+
+    "! Checks whether a buffered entry is still within the TTL
+    "!
+    "! @parameter iv_loaded_at | time the entry was stored
+    "! @parameter iv_now       | current time
+    "! @parameter rv_fresh     | ABAP_TRUE = entry may still be used
+    CLASS-METHODS is_fresh
+      IMPORTING
+        iv_loaded_at    TYPE timestamp
+        iv_now          TYPE timestamp
+      RETURNING
+        VALUE(rv_fresh) TYPE abap_bool.
+ENDCLASS.
+
+
+CLASS zcl_gsam_partner_buffer IMPLEMENTATION.
+
+  METHOD get.
+    DATA: lv_now     TYPE timestamp,
+          lv_allowed TYPE abap_bool,
+          lv_msg     TYPE c LENGTH 255.
+
+    rv_allowed = abap_false.                 " default = fail closed
+
+    " Without a destination the RFC cannot be called -> deny
+    IF iv_destination IS INITIAL.
+      RETURN.
+    ENDIF.
+
+    GET TIME STAMP FIELD lv_now.
+
+    " Step 1: BP already buffered (and not expired)? -> no RFC needed
+    READ TABLE gt_bp_gsam ASSIGNING FIELD-SYMBOL(<ls_bp_gsam>)
+         WITH TABLE KEY destination = iv_destination
+                        uname       = sy-uname
+                        bp_number   = iv_partner.
+    IF sy-subrc = 0
+       AND is_fresh( iv_loaded_at = <ls_bp_gsam>-loaded_at
+                     iv_now       = lv_now ) = abap_true.
+      rv_allowed = <ls_bp_gsam>-gsam_flag.
+      RETURN.
+    ENDIF.
+
+    " Step 2: not buffered / expired -> GSAM check via RFC
+    CLEAR lv_allowed.
+    CALL FUNCTION 'ZGSAM_GARM' DESTINATION iv_destination
+      EXPORTING
+        i_customer            = iv_partner
+        i_user                = sy-uname
+      IMPORTING
+        e_allowed             = lv_allowed
+      EXCEPTIONS
+        system_failure        = 1 MESSAGE lv_msg
+        communication_failure = 2 MESSAGE lv_msg
+        OTHERS                = 3.
+    IF sy-subrc <> 0.
+      " RFC failed -> deny access, do NOT buffer (a later call can retry)
+      RETURN.
+    ENDIF.
+
+    " Step 3: buffer the result so duplicate BPs need no further RFC
+    set( iv_partner     = iv_partner
+         iv_destination = iv_destination
+         iv_allowed     = lv_allowed ).
+
+    " Same semantics as the original check: space = denied, anything else = allowed
+    rv_allowed = COND #( WHEN lv_allowed IS INITIAL THEN abap_false
+                         ELSE abap_true ).
+  ENDMETHOD.
+
+
+  METHOD set.
+    DATA ls_bp_gsam TYPE ty_bp_gsam.
+
+    ls_bp_gsam-destination = iv_destination.
+    ls_bp_gsam-uname       = sy-uname.
+    ls_bp_gsam-bp_number   = iv_partner.
+    " Normalize flag to ABAP_TRUE / ABAP_FALSE
+    ls_bp_gsam-gsam_flag   = COND #( WHEN iv_allowed IS INITIAL THEN abap_false
+                                     ELSE abap_true ).
+    GET TIME STAMP FIELD ls_bp_gsam-loaded_at.
+
+    INSERT ls_bp_gsam INTO TABLE gt_bp_gsam.
+    IF sy-subrc <> 0.
+      " Entry exists already (e.g. expired) -> overwrite flag and timestamp
+      MODIFY TABLE gt_bp_gsam FROM ls_bp_gsam.
+    ENDIF.
+  ENDMETHOD.
+
+
+  METHOD clear.
+    CLEAR gt_bp_gsam.
+  ENDMETHOD.
+
+
+  METHOD is_fresh.
+    rv_fresh = abap_false.                   " on any doubt -> treat as expired
+
+    TRY.
+        DATA(lv_age_seconds) = cl_abap_tstmp=>subtract( tstmp1 = iv_now
+                                                        tstmp2 = iv_loaded_at ).
+        IF lv_age_seconds >= 0 AND lv_age_seconds <= gc_ttl_seconds.
+          rv_fresh = abap_true.
+        ENDIF.
+      CATCH cx_root.
+        " Invalid timestamp -> keep rv_fresh = abap_false, entry gets refreshed
+    ENDTRY.
+  ENDMETHOD.
+
+ENDCLASS.
+
