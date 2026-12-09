@@ -1,7 +1,7 @@
 "! Session-level buffer for GSAM partner checks.
 "! Avoids repeated RFC calls to ZGSAM_GARM for the same partner number.
 CLASS zcl_gsam_partner_buffer DEFINITION
-  PUBLIC
+  PUBLIC 
   FINAL
   CREATE PRIVATE.
 
